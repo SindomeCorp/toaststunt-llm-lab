@@ -169,6 +169,20 @@ To regenerate the interactive transcript from the canonical [feature source](moo
 python3 moo/install.py --transcript > moo/install.moo
 ```
 
+## Batch inspection
+
+The portable feature supports `verb_data_batch` and `object_data_batch` through the standard `@mcp` dispatcher. Both use the attached programmer's permissions and work with feature eval disabled. Use the matching [moo-mcp tool profile](https://github.com/SindomeCorp/moo-mcp/blob/main/docs/batch-inspection.md). Call `hello` to check the installed operations. Example arguments for the two tools follow.
+
+```json
+{"targets":["$string_utils:trim","#123:look"],"start_line":1,"end_line":5}
+```
+
+```json
+{"objects":["$thing","#123"],"properties":["name","description"],"include_ancestors":true}
+```
+
+Fresh installations include both tools. Updating the server alone leaves an existing feature unchanged. To update an unmodified earlier feature, save a checkpoint and identify the feature and programmer with `hello`. In [install.moo](moo/install.moo) substitute those two numbers. Run just the five new helper sections from `validate_inspection_request` through `inspection_batch` in order, including their stub commands. Check for existing local names first. Then run only the `@program` block for `dispatch`. Do not repeat creation, the dispatch stub or attachment. Preserve any local changes when merging the dispatch block. Run `python3 verify-mcp.py` and check for “Both batch inspection tools verified.” before saving another checkpoint.
+
 ## Update components or test a different MCP server
 
 Rerun `./setup.sh` to fetch all three repositories' latest default-branch commits, rebuild the engine, refresh MCP dependencies when the MCP revision changes, and enable and restart the service. Use `./setup.sh --server-only` for a checkout created in server-only mode. Add `--register-codex` to a normal setup run only if you also want to add or update the Codex registration.

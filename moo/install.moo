@@ -40,11 +40,13 @@ if (caller != this || caller_perms() != this.mcp_programmer || player != this.mc
 endif
 {op, params} = args;
 if (op == "hello")
-  ops = {"hello", "verb-data", "verbs-json", "props-json", "show-json", "contents", "location", "cored_json", "defines_verb_json", "defines_prop_json", "search-json", "run_moo_code_search", "prop-search"};
+  ops = {"hello", "verb_data_batch", "object_data_batch", "verb-data", "verbs-json", "props-json", "show-json", "contents", "location", "cored_json", "defines_verb_json", "defines_prop_json", "search-json", "run_moo_code_search", "prop-search"};
   if (this.mcp_eval_enabled)
     ops = {@ops, "run_moo_eval"};
   endif
   return ["protocol" -> 1, "server" -> server_version(), "feature" -> tostr(this), "programmer" -> tostr(player), "operations" -> ops, "regex" -> `!!function_info("pcre_match") ! E_INVARG => false'];
+elseif (op in {"verb_data_batch", "object_data_batch"})
+  return this:inspection_batch(op, params);
 elseif (op in {"defines_verb_json", "defines_prop_json", "search-json", "run_moo_code_search", "prop-search"})
   return this:search(op, params);
 elseif (op == "cored_json")
@@ -420,6 +422,264 @@ if (caller != this || caller_perms() != this.mcp_programmer || player != this.mc
 endif
 {value, pattern, kind} = args;
 return kind == "regex" ? !!pcre_match(value, pattern) | !!index(value, pattern);
+.
+
+;;add_verb({{FEATURE}}, {{{PROGRAMMER}}, "rxd", "validate_inspection_request"}, {"this", "none", "this"}); notify(player, "MOO-MCP-INSTALL true");
+@program {{FEATURE}}:validate_inspection_request
+":validate_inspection_request(MAP request, BOOL verb_batch) => LIST";
+"Validate the request and return the ordered list of targets.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
+  raise(E_PERM);
+endif
+{request, verb_batch} = args;
+field = verb_batch ? "targets" | "objects";
+flags = verb_batch ? {"include_source", "include_metadata"} | {"include_values", "include_ancestors", "include_verbs", "include_contents"};
+bounds = verb_batch ? {"start_line", "end_line"} | {"verb_start", "contents_start"};
+if (typeof(request) != MAP || !maphaskey(request, field) || typeof(targets = request[field]) != LIST || !targets || length(targets) > 20)
+  raise(E_INVARG, tostr("Provide 1 to 20 entries in ", field, "."));
+endif
+for value, key in (request)
+  if (key == field)
+    continue;
+  elseif (key in flags)
+    if (typeof(value) != BOOL)
+      raise(E_INVARG, tostr("Expected true or false for ", key, "."));
+    endif
+  elseif (key in bounds)
+    if (typeof(value) != INT || value < 1 || value > 1000000)
+      raise(E_INVARG, tostr("Use a number from 1 to 1000000 for ", key, "."));
+    endif
+  elseif (key == "offset")
+    if (typeof(value) != INT || value < 0 || value >= length(targets))
+      raise(E_INVARG, "Offset must identify a target starting at zero.");
+    endif
+  elseif (key == "max_bytes")
+    if (typeof(value) != INT || value < 1024 || value > 49152)
+      raise(E_INVARG, "Use a response limit from 1024 to 49152 bytes.");
+    endif
+  elseif (!verb_batch && key == "properties")
+    if (typeof(value) != LIST || length(value) > 64)
+      raise(E_INVARG, "Provide a list of up to 64 property names.");
+    endif
+    for name in (value)
+      if (typeof(name) != STR || !name || length(name) > 128)
+        raise(E_INVARG, "Use property names from 1 to 128 characters.");
+      endif
+    endfor
+  else
+    raise(E_INVARG, tostr("Unknown batch option ", key, "."));
+  endif
+endfor
+if (`request["start_line"] ! E_RANGE => 1' > `request["end_line"] ! E_RANGE => 1000000')
+  raise(E_INVARG, "The end line must be at or after the start line.");
+endif
+return targets;
+.
+
+;;add_verb({{FEATURE}}, {{{PROGRAMMER}}, "rxd", "inspection_properties"}, {"this", "none", "this"}); notify(player, "MOO-MCP-INSTALL true");
+@program {{FEATURE}}:inspection_properties
+":inspection_properties(OBJ object, LIST names, ?BOOL values=true) => MAP";
+"Inspect selected properties and follow clear values through their actual parent chain.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
+  raise(E_PERM);
+endif
+{object, names, ?values = true} = args;
+rows = [];
+if (!names)
+  return rows;
+endif
+for name in (names)
+  if (ticks_left() < 5000 || seconds_left() < 2)
+    suspend(0);
+  endif
+  try
+    if (name in {"name", "r", "w", "f", "programmer", "wizard", "owner", "location", "contents"})
+      row = ["defined_on" -> "builtin", "value_from" -> object, "clear" -> false];
+    else
+      {owner, perms} = property_info(object, name);
+      row = ["owner" -> owner, "permissions" -> perms, "clear" -> is_clear_property(object, name) ? true | false];
+      "Follow the first parent carrying the property, even after finding an override.";
+      origin = object;
+      while (1)
+        if (ticks_left() < 5000 || seconds_left() < 2)
+          suspend(0);
+        endif
+        if (!maphaskey(row, "value_from") && !is_clear_property(origin, name))
+          row["value_from"] = origin;
+        endif
+        next = #-1;
+        for base in (parents(origin))
+          if (property_exists(base, name))
+            next = base;
+            break;
+          endif
+        endfor
+        if (!valid(next))
+          row["defined_on"] = origin;
+          break;
+        endif
+        origin = next;
+      endwhile
+    endif
+    if (values)
+      value = object.(name);
+      kind = typeof(value);
+      if (kind == WAIF || kind == ANON)
+        row["type"] = kind == WAIF ? "waif" | "anonymous";
+        row["value_error"] = "opaque";
+      elseif (value_bytes(value) > 65536)
+        row["value_error"] = "too_large";
+      elseif (kind == LIST || kind == MAP)
+        "Retain object, error and non-string key types inside collections.";
+        row["type"] = kind == LIST ? "list" | "map";
+        row["encoding"] = "embedded-types";
+        row["value"] = `parse_json(generate_json(value, "embedded-types", true)) ! ANY => E_INVARG';
+        if (typeof(row["value"]) == ERR)
+          row = mapdelete(row, "value");
+          row["value_error"] = "unsupported_collection";
+        endif
+      else
+        row["type"] = ([OBJ -> "object", ERR -> "error", STR -> "string", INT -> "integer", FLOAT -> "float", BOOL -> "boolean"])[kind];
+        row["value"] = value;
+      endif
+    endif
+    rows[name] = row;
+  except e (E_PROPNF, E_PERM, E_INVARG)
+    rows[name] = ["error" -> toliteral(e[1])];
+  endtry
+endfor
+return rows;
+.
+
+;;add_verb({{FEATURE}}, {{{PROGRAMMER}}, "rxd", "batch_object"}, {"this", "none", "this"}); notify(player, "MOO-MCP-INSTALL true");
+@program {{FEATURE}}:batch_object
+":batch_object(OBJ object, MAP options) => MAP";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
+  raise(E_PERM);
+endif
+{object, options} = args;
+data = this:object_summary(object);
+if (`options["include_ancestors"] ! E_RANGE => false')
+  data["ancestors"] = ancestors(object);
+endif
+names = `options["properties"] ! E_RANGE => {}';
+data["props"] = this:inspection_properties(object, names, `options["include_values"] ! E_RANGE => true');
+if (`options["include_verbs"] ! E_RANGE => false')
+  inventory = verbs(object);
+  start = `options["verb_start"] ! E_RANGE => 1';
+  stop = min(length(inventory), start + 99);
+  rows = {};
+  for slot in [start..stop]
+    if (ticks_left() < 5000 || seconds_left() < 2)
+      suspend(0);
+    endif
+    rows = {@rows, this:verb_metadata(object, slot)};
+  endfor
+  data["verbs"] = rows;
+  data["verb_count"] = length(inventory);
+  data["next_verb_start"] = stop < length(inventory) ? stop + 1 | 0;
+endif
+if (`options["include_contents"] ! E_RANGE => false')
+  items = object.contents;
+  start = `options["contents_start"] ! E_RANGE => 1';
+  stop = min(length(items), start + 99);
+  data["contents"] = start > stop ? {} | items[start..stop];
+  data["contents_count"] = length(items);
+  data["next_contents_start"] = stop < length(items) ? stop + 1 | 0;
+endif
+return data;
+.
+
+;;add_verb({{FEATURE}}, {{{PROGRAMMER}}, "rxd", "batch_verb"}, {"this", "none", "this"}); notify(player, "MOO-MCP-INSTALL true");
+@program {{FEATURE}}:batch_verb
+":batch_verb(OBJ object, STR selector, MAP options) => MAP";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
+  raise(E_PERM);
+endif
+{object, selector, options} = args;
+data = this:verb_data(object, selector, "resolved");
+if (!`options["include_metadata"] ! E_RANGE => true')
+  data = ["defined_on" -> ["object" -> data["defined_on"]["object"]], "names" -> data["names"], "verb_index" -> data["verb_index"], "source" -> data["source"]];
+endif
+lines = data["source"]["code_lines"];
+if (`options["include_source"] ! E_RANGE => true')
+  first = `options["start_line"] ! E_RANGE => 1';
+  last = min(length(lines), `options["end_line"] ! E_RANGE => length(lines)');
+  data["source"]["code_lines"] = first > last ? {} | lines[first..last];
+else
+  data["source"] = mapdelete(data["source"], "code_lines");
+endif
+return data;
+.
+
+;;add_verb({{FEATURE}}, {{{PROGRAMMER}}, "rxd", "inspection_batch"}, {"this", "none", "this"}); notify(player, "MOO-MCP-INSTALL true");
+@program {{FEATURE}}:inspection_batch
+":inspection_batch(STR op, MAP request) => MAP";
+"Inspect a bounded page of targets, isolating failures and preserving input order.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
+  raise(E_PERM);
+endif
+{op, request} = args;
+verb_batch = op == "verb_data_batch";
+targets = this:validate_inspection_request(request, verb_batch);
+limit = `request["max_bytes"] ! E_RANGE => 49152';
+offset = `request["offset"] ! E_RANGE => 0';
+page = ["requested" -> length(targets), "offset" -> offset, "successful" -> 0, "failed" -> 0, "next_offset" -> -1, "truncated" -> false, "results" -> {}];
+"Reserve space for the prefix, counters, separators and continuation fields.";
+used = length(generate_json(page, "common-subset", true)) + 128;
+for i in [offset + 1..length(targets)]
+  if (ticks_left() < 5000 || seconds_left() < 2)
+    suspend(0);
+  endif
+  target = targets[i];
+  row = ["index" -> i - 1];
+  try
+    if (typeof(target) != STR || !target || length(target) > 256)
+      raise(E_INVARG, "Use a target string of 1 to 256 characters.");
+    endif
+    row["target"] = target;
+    if (verb_batch)
+      if (!(colon = index(target, ":")) || colon == 1 || colon == length(target))
+        raise(E_INVARG, "Expected object:verb or object::verb.");
+      endif
+      ref = target[1..colon - 1];
+      selector = target[colon + 1..$];
+      is_waif = selector[1] == ":";
+      name = is_waif ? selector[2..$] | selector;
+      if (length(name) >= 2 && name[1] == "\"" && name[$] == "\"")
+        name = name[2..$ - 1];
+      endif
+      selector = is_waif ? ":" + name | name;
+      if (!name || index(name, ":") || index(name, " ") || index(name, "\""))
+        raise(E_INVARG, "Supply one verb name.");
+      endif
+    else
+      ref = target;
+    endif
+    object = this:resolve_object(ref);
+    row["data"] = verb_batch ? this:batch_verb(object, selector, request) | this:batch_object(object, request);
+    size = length(generate_json(row, "common-subset", true));
+  except e (ANY)
+    row = `mapdelete(row, "data") ! E_RANGE => row';
+    row["error"] = toliteral(e[1]);
+    row["message"] = e[1] == E_INVARG ? e[2] | tostr(e[1]);
+    size = length(generate_json(row, "common-subset", true));
+  endtry
+  if (used + size > limit)
+    if (page["results"])
+      page["truncated"] = true;
+      page["next_offset"] = i - 1;
+      break;
+    endif
+    row = ["index" -> i - 1, "error" -> "item_too_large", "message" -> "Request fewer lines or properties, or increase max_bytes."];
+    size = length(generate_json(row));
+  endif
+  used = used + size;
+  count = maphaskey(row, "error") ? "failed" | "successful";
+  page[count] = page[count] + 1;
+  page["results"] = {@page["results"], row};
+endfor
+return page;
 .
 
 ;;{{FEATURE}}.feature_verbs = {"@mcp"}; added = {{PROGRAMMER}}:add_feature({{FEATURE}}); notify(player, "MOO-MCP-INSTALL " + generate_json(["attached" -> ({{FEATURE}} in {{PROGRAMMER}}.features) && added == 1, "object" -> tostr({{FEATURE}}), "programmer" -> tostr({{PROGRAMMER}})]));

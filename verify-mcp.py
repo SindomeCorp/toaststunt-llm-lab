@@ -52,6 +52,19 @@ def main():
             source = tool("verb-data", {"object": hello["feature"], "verb": "@mcp"}, 4)
             if not source["source"]["code_lines"]:
                 raise RuntimeError("The lab profile could not read the installed verb source.")
+            batches = {"verb_data_batch", "object_data_batch"}
+            if batches <= names and batches <= set(hello.get("operations", [])):
+                verbs = tool("verb_data_batch", {"targets": [hello["feature"] + ":@mcp"],
+                                                "end_line": 1}, 5)
+                objects = tool("object_data_batch", {"objects": [hello["feature"]],
+                                                     "properties": ["name"]}, 6)
+                if (verbs["successful"] != 1 or objects["successful"] != 1
+                        or verbs["results"][0]["data"]["source"]["code_lines"] != source["source"]["code_lines"][:1]
+                        or objects["results"][0]["data"]["object"] != hello["feature"]):
+                    raise RuntimeError("Batch inspection failed.")
+                print("Both batch inspection tools verified.")
+            else:
+                print("Batch inspection unavailable. Check the MCP revision and installed feature.")
             print(f"MCP verified: {len(tools)} tools, feature {hello['feature']}.")
         finally:
             child.stdin.close()
