@@ -4,6 +4,8 @@
 
 This repository sets up a local ToastStunt MOO with a stock ToastCore database and gives Codex a dedicated programmer login through MCP. The MOO listens only on the local machine. You can also supply an existing ToastStunt database if it supports compatible feature dispatch and `@program`.
 
+[Changelog](CHANGELOG.md)
+
 ## Quick start on Ubuntu or Debian
 
 Install the [ToastStunt build prerequisites](https://github.com/lisdude/toaststunt#build-instructions), plus Git, Python 3.9+, Node.js 22+, npm, and `flock` (provided by `util-linux`). You need a working systemd user manager. To register the MCP server automatically, the Codex CLI must also be available as `codex` in your terminal.
@@ -171,7 +173,7 @@ python3 moo/install.py --transcript > moo/install.moo
 
 ## Batch inspection
 
-The portable feature supports `verb_data_batch` and `object_data_batch` through the standard `@mcp` dispatcher. Both use the attached programmer's permissions and work with feature eval disabled. Use the matching [moo-mcp tool profile](https://github.com/SindomeCorp/moo-mcp/blob/main/docs/batch-inspection.md). Call `hello` to check the installed operations. Example arguments for the two tools follow.
+The portable feature supports `verb_data_batch`, `object_data_batch` and `compare_objects` through the standard `@mcp` dispatcher. All three use the attached programmer's permissions and work with feature eval disabled. Use the matching [moo-mcp tool profile](https://github.com/SindomeCorp/moo-mcp/blob/main/docs/batch-inspection.md). Call `hello` to check the installed operations. Example arguments for the three tools follow.
 
 ```json
 {"targets":["$string_utils:trim","#123:look"],"start_line":1,"end_line":5}
@@ -181,7 +183,20 @@ The portable feature supports `verb_data_batch` and `object_data_batch` through 
 {"objects":["$thing","#123"],"properties":["name","description"],"include_ancestors":true}
 ```
 
-Fresh installations include both tools. Updating the server alone leaves an existing feature unchanged. To update an unmodified earlier feature, save a checkpoint and identify the feature and programmer with `hello`. In [install.moo](moo/install.moo) substitute those two numbers. Run just the five new helper sections from `validate_inspection_request` through `inspection_batch` in order, including their stub commands. Check for existing local names first. Then run only the `@program` block for `dispatch`. Do not repeat creation, the dispatch stub or attachment. Preserve any local changes when merging the dispatch block. Run `python3 verify-mcp.py` and check for “Both batch inspection tools verified.” before saving another checkpoint.
+```json
+{"objects":["$thing"],"properties":["name","description"],"include_metadata":true}
+```
+
+Use `compare_objects` with one object to compare against its parent or two to compare a pair. Set `ignore_same_value` to true to hide overrides with the same effective value. To include every match, set `differences_only` to false instead. Unknown values remain visible. Follow `next_offset` while `truncated` is true.
+
+### Upgrade an existing feature
+
+Fresh installations include all three operations. Updating the server alone leaves an existing feature unchanged. For an unmodified earlier feature, save a checkpoint, identify the feature and programmer with `hello`, and substitute their numbers in [install.moo](moo/install.moo).
+
+1. If upgrading from before batch inspection, install the five helper sections from `validate_inspection_request` through `inspection_batch` in order. If both batch operations already exist, update only the `@program` block of `inspection_properties`.
+2. Install `compare_properties` and `comparison_page`, including the stub commands for new verbs only. Check for existing names and preserve any local customizations.
+3. Update only the `@program` block for `dispatch`. Leave creation and attachment commands out of the upgrade.
+4. Run `python3 verify-mcp.py` with the matching MCP server. Check for “Both batch inspection tools verified.” and “Object comparison verified.” before saving another checkpoint.
 
 ## Update components or test a different MCP server
 

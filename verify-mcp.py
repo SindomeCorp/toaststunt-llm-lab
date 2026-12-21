@@ -65,6 +65,18 @@ def main():
                 print("Both batch inspection tools verified.")
             else:
                 print("Batch inspection unavailable. Check the MCP revision and installed feature.")
+            if "compare_objects" in names and "compare_objects" in hello.get("operations", []):
+                same = tool("compare_objects", {"objects": [hello["feature"], hello["feature"]],
+                                                "properties": ["name"]}, 7)
+                parent = tool("compare_objects", {"objects": [hello["feature"]],
+                                                  "properties": ["name"], "differences_only": False}, 8)
+                if (same["results"] or same["compared"] != 1 or same["unknown"] or
+                        parent["results"][0]["first"]["value"] != "MOO MCP Feature" or
+                        parent["first"] != hello["feature"]):
+                    raise RuntimeError("Object comparison failed.")
+                print("Object comparison verified.")
+            else:
+                print("Object comparison unavailable. Check the MCP revision and installed feature.")
             print(f"MCP verified: {len(tools)} tools, feature {hello['feature']}.")
         finally:
             child.stdin.close()

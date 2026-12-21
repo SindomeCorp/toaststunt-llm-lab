@@ -40,11 +40,13 @@ if (caller != this || caller_perms() != this.mcp_programmer || player != this.mc
 endif
 {op, params} = args;
 if (op == "hello")
-  ops = {"hello", "verb_data_batch", "object_data_batch", "verb-data", "verbs-json", "props-json", "show-json", "contents", "location", "cored_json", "defines_verb_json", "defines_prop_json", "search-json", "run_moo_code_search", "prop-search"};
+  ops = {"hello", "compare_objects", "verb_data_batch", "object_data_batch", "verb-data", "verbs-json", "props-json", "show-json", "contents", "location", "cored_json", "defines_verb_json", "defines_prop_json", "search-json", "run_moo_code_search", "prop-search"};
   if (this.mcp_eval_enabled)
     ops = {@ops, "run_moo_eval"};
   endif
   return ["protocol" -> 1, "server" -> server_version(), "feature" -> tostr(this), "programmer" -> tostr(player), "operations" -> ops, "regex" -> `!!function_info("pcre_match") ! E_INVARG => false'];
+elseif (op == "compare_objects")
+  return this:comparison_page(params);
 elseif (op in {"verb_data_batch", "object_data_batch"})
   return this:inspection_batch(op, params);
 elseif (op in {"defines_verb_json", "defines_prop_json", "search-json", "run_moo_code_search", "prop-search"})
@@ -478,12 +480,12 @@ return targets;
 
 ;;add_verb({{FEATURE}}, {{{PROGRAMMER}}, "rxd", "inspection_properties"}, {"this", "none", "this"}); notify(player, "MOO-MCP-INSTALL true");
 @program {{FEATURE}}:inspection_properties
-":inspection_properties(OBJ object, LIST names, ?BOOL values=true) => MAP";
+":inspection_properties(OBJ object, LIST names, ?BOOL values=true, ?BOOL native=false) => MAP";
 "Inspect selected properties and follow clear values through their actual parent chain.";
 if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
   raise(E_PERM);
 endif
-{object, names, ?values = true} = args;
+{object, names, ?values = true, ?native = false} = args;
 rows = [];
 if (!names)
   return rows;
@@ -532,11 +534,15 @@ for name in (names)
       elseif (kind == LIST || kind == MAP)
         "Retain object, error and non-string key types inside collections.";
         row["type"] = kind == LIST ? "list" | "map";
-        row["encoding"] = "embedded-types";
-        row["value"] = `parse_json(generate_json(value, "embedded-types", true)) ! ANY => E_INVARG';
-        if (typeof(row["value"]) == ERR)
-          row = mapdelete(row, "value");
-          row["value_error"] = "unsupported_collection";
+        if (native)
+          row["value"] = value;
+        else
+          row["encoding"] = "embedded-types";
+          row["value"] = `parse_json(generate_json(value, "embedded-types", true)) ! ANY => E_INVARG';
+          if (typeof(row["value"]) == ERR)
+            row = mapdelete(row, "value");
+            row["value_error"] = "unsupported_collection";
+          endif
         endif
       else
         row["type"] = ([OBJ -> "object", ERR -> "error", STR -> "string", INT -> "integer", FLOAT -> "float", BOOL -> "boolean"])[kind];
@@ -677,6 +683,255 @@ for i in [offset + 1..length(targets)]
   used = used + size;
   count = maphaskey(row, "error") ? "failed" | "successful";
   page[count] = page[count] + 1;
+  page["results"] = {@page["results"], row};
+endfor
+return page;
+.
+
+;;add_verb({{FEATURE}}, {{{PROGRAMMER}}, "rxd", "compare_properties"}, {"this", "none", "this"}); notify(player, "MOO-MCP-INSTALL true");
+@program {{FEATURE}}:compare_properties
+":compare_properties(OBJ first, OBJ second, ?MAP options=[]) => MAP";
+"Compare selected properties or the union of readable definitions, keeping unknown values separate from matches.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
+  raise(E_PERM);
+endif
+{first, second, ?options = []} = args;
+if (typeof(options) != MAP)
+  raise(E_INVARG, "Expected a map of comparison options.");
+endif
+names = {};
+for option, key in (options)
+  if (key == "properties")
+    if (typeof(option) != LIST)
+      raise(E_INVARG, "Supply property names as a list.");
+    endif
+    for name in (option)
+      if (typeof(name) != STR || !name)
+        raise(E_INVARG, "Supply non-empty property names.");
+      endif
+      names = setadd(names, name);
+    endfor
+  elseif (!(key in {"compare_clear", "compare_owners", "compare_permissions", "include_values", "differences_only"}) || typeof(option) != BOOL)
+    raise(E_INVARG, tostr("Unknown comparison option or invalid boolean for ", key, "."));
+  endif
+endfor
+targets = {first, second};
+for object in (targets)
+  if (typeof(object) != OBJ || !valid(object))
+    raise(E_INVARG, "Choose two valid objects.");
+  elseif (!player.programmer || !(player.wizard || player == object.owner || object.r))
+    raise(E_PERM, tostr("You cannot inspect ", object, "."));
+  endif
+endfor
+if (!names)
+  bases = {first, @ancestors(first)};
+  for base in ({second, @ancestors(second)})
+    bases = setadd(bases, base);
+  endfor
+  for base in (bases)
+    try
+      defined = properties(base);
+    except (E_PERM)
+      raise(E_PERM, tostr("Cannot list properties on ", base, ". Specify property names to compare."));
+    endtry
+    for name in (defined)
+      if (ticks_left() < 5000 || seconds_left() < 2)
+        suspend(0);
+      endif
+      names = setadd(names, name);
+    endfor
+  endfor
+endif
+fields = {};
+if (`options["compare_clear"] ! E_RANGE => true')
+  fields = {"clear"};
+endif
+if (`options["compare_owners"] ! E_RANGE => false')
+  fields = {@fields, "owner"};
+endif
+if (`options["compare_permissions"] ! E_RANGE => false')
+  fields = {@fields, "permissions"};
+endif
+include_values = `options["include_values"] ! E_RANGE => true';
+differences_only = `options["differences_only"] ! E_RANGE => true';
+first_props = this:inspection_properties(first, names, true, true);
+second_props = this:inspection_properties(second, names, true, true);
+rows = [];
+different = 0;
+unknown = 0;
+for name in (names)
+  if (ticks_left() < 5000 || seconds_left() < 2)
+    suspend(0);
+  endif
+  left = first_props[name];
+  right = second_props[name];
+  changes = {};
+  left_error = `left["error"] ! E_RANGE => ""';
+  right_error = `right["error"] ! E_RANGE => ""';
+  if (left_error == "E_PROPNF" && !right_error)
+    changes = {"only_second"};
+  elseif (right_error == "E_PROPNF" && !left_error)
+    changes = {"only_first"};
+  elseif (left_error || right_error)
+    changes = {"unknown"};
+  else
+    if (maphaskey(left, "value_error") || maphaskey(right, "value_error"))
+      changes = {"unknown"};
+    elseif (left["type"] != right["type"])
+      changes = {"type"};
+    elseif (!equal(left["value"], right["value"]))
+      changes = {"value"};
+    elseif (left["type"] in {"list", "map"} && !equal(toliteral(left["value"]), toliteral(right["value"])))
+      "Native equality treats nested true and 1 as equal.";
+      changes = {"value"};
+    endif
+    for field in (fields)
+      if (maphaskey(left, field) && left[field] != right[field])
+        changes = {@changes, field};
+      endif
+    endfor
+  endif
+  if ("unknown" in changes)
+    unknown = unknown + 1;
+  elseif (changes)
+    different = different + 1;
+  elseif (differences_only)
+    continue;
+  endif
+  if (!include_values)
+    if (maphaskey(left, "value"))
+      left = mapdelete(left, "value");
+    endif
+    if (maphaskey(right, "value"))
+      right = mapdelete(right, "value");
+    endif
+  endif
+  rows[name] = ["changes" -> changes, "first" -> left, "second" -> right];
+endfor
+for i in [1..2]
+  object = targets[i];
+  if (!valid(object))
+    raise(E_INVARG, "An object changed during comparison. Please try again.");
+  endif
+endfor
+return ["first" -> first, "second" -> second, "compared" -> length(names), "different" -> different, "unknown" -> unknown, "properties" -> rows];
+.
+
+;;add_verb({{FEATURE}}, {{{PROGRAMMER}}, "rxd", "comparison_page"}, {"this", "none", "this"}); notify(player, "MOO-MCP-INSTALL true");
+@program {{FEATURE}}:comparison_page
+":comparison_page(MAP request) => MAP";
+"Compare properties and page the filtered results in property name order.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
+  raise(E_PERM);
+endif
+{request} = args;
+refs = `request["objects"] ! E_RANGE => {}';
+if (typeof(refs) != LIST || !(length(refs) in {1, 2}))
+  raise(E_INVARG, "Provide one object to compare with its parent or two objects.");
+endif
+for value, key in (request)
+  if (key == "objects")
+    continue;
+  elseif (key in {"include_metadata", "include_values", "differences_only", "ignore_same_value"})
+    if (typeof(value) != BOOL)
+      raise(E_INVARG, tostr("Expected true or false for ", key, "."));
+    endif
+  elseif (key == "properties")
+    if (typeof(value) != LIST || !value || length(value) > 64)
+      raise(E_INVARG, "Select 1 to 64 properties or omit properties to compare all.");
+    endif
+    for name in (value)
+      if (typeof(name) != STR || !name || length(name) > 128)
+        raise(E_INVARG, "Use property names of 1 to 128 characters.");
+      endif
+    endfor
+  elseif (key == "offset")
+    if (typeof(value) != INT || value < 0)
+      raise(E_INVARG, "Expected a nonnegative offset.");
+    endif
+  elseif (key == "max_bytes")
+    if (typeof(value) != INT || value < 1024 || value > 49152)
+      raise(E_INVARG, "Use a response limit from 1024 to 49152 bytes.");
+    endif
+  else
+    raise(E_INVARG, tostr("Unknown comparison option ", key, "."));
+  endif
+endfor
+targets = {};
+for ref in (refs)
+  if (typeof(ref) != STR || length(ref) > 256)
+    raise(E_INVARG, "Expected a numbered object or system reference.");
+  endif
+  targets = {@targets, this:resolve_object(ref)};
+endfor
+if (length(targets) == 1)
+  targets = {@targets, parent(targets[1])};
+endif
+metadata = `request["include_metadata"] ! E_RANGE => false';
+ignore_same = `request["ignore_same_value"] ! E_RANGE => false';
+differences_only = `request["differences_only"] ! E_RANGE => true';
+if (ignore_same && !differences_only)
+  raise(E_INVARG, "Use differences_only=true with ignore_same_value.");
+endif
+options = ["properties" -> `request["properties"] ! E_RANGE => {}', "include_values" -> `request["include_values"] ! E_RANGE => true', "differences_only" -> differences_only, "compare_clear" -> ignore_same ? false | true];
+if (metadata && !ignore_same)
+  options["compare_owners"] = true;
+  options["compare_permissions"] = true;
+endif
+page = this:compare_properties(@targets, options);
+rows = page["properties"];
+page = mapdelete(page, "properties");
+names = mapkeys(rows);
+offset = `request["offset"] ! E_RANGE => 0';
+limit = `request["max_bytes"] ! E_RANGE => 49152';
+if (offset && offset >= length(names))
+  raise(E_INVARG, "Offset is beyond the comparison results.");
+endif
+page["offset"] = offset;
+page["total"] = length(names);
+page["results"] = {};
+page["truncated"] = false;
+page["next_offset"] = -1;
+"Reserve space for the request id, transport envelope and continuation fields.";
+used = length(generate_json(page, "common-subset", true)) + 160;
+for i in [offset + 1..length(names)]
+  if (ticks_left() < 5000 || seconds_left() < 2)
+    suspend(0);
+  endif
+  name = names[i];
+  row = rows[name];
+  row["name"] = name;
+  for side in ({"first", "second"})
+    prop = row[side];
+    if (!metadata && maphaskey(prop, "owner"))
+      prop = mapdelete(mapdelete(prop, "owner"), "permissions");
+    endif
+    if (maphaskey(prop, "value") && prop["type"] in {"list", "map"})
+      try
+        prop["value"] = parse_json(generate_json(prop["value"], "embedded-types", true));
+        prop["encoding"] = "embedded-types";
+      except (E_INVARG, E_QUOTA, E_TYPE)
+        prop = mapdelete(prop, "value");
+        prop["value_error"] = "unsupported_collection";
+      endtry
+    endif
+    row[side] = prop;
+  endfor
+  size = length(generate_json(row, "common-subset", true)) + 1;
+  if (used + size > limit)
+    if (page["results"])
+      page["truncated"] = true;
+      page["next_offset"] = i - 1;
+      break;
+    endif
+    row = ["name" -> name, "error" -> "item_too_large", "changes" -> row["changes"]];
+    size = length(generate_json(row, "common-subset", true)) + 1;
+    if (used + size > limit)
+      row = ["index" -> i - 1, "error" -> "item_too_large", "changes" -> row["changes"]];
+      size = length(generate_json(row, "common-subset", true)) + 1;
+    endif
+  endif
+  used = used + size;
   page["results"] = {@page["results"], row};
 endfor
 return page;
