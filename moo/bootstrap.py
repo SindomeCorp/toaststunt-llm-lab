@@ -66,6 +66,8 @@ def main():
         player_name = json.dumps(credentials["programmer_user"])
         new_password = json.dumps(credentials["programmer_password"])
         admin_password = json.dumps(wizard_password)
+        # Stock ToastCore requires an explicit personal size_quota for @verb.
+        # Copy the inherited allowance only when creating this account.
         account = wizard.evaluate(
             f'player.password = $login:encrypt_password({admin_password}); '
             'player.last_password_time = time(); '
@@ -73,6 +75,7 @@ def main():
             'if (!valid(p)) p = create($prog); '
             f'p.name = {player_name}; p.aliases = {{p.name}}; '
             'p.programmer = 1; set_player_flag(p, 1); p.owner = p; '
+            'p.size_quota = p.size_quota; '
             '$player_db:insert(p.name, p); move(p, $player_start); '
             'elseif (!p.programmer || p.wizard || p.owner != p) '
             'raise(E_PERM, "An unrelated account has the configured programmer name."); endif '

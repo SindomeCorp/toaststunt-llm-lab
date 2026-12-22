@@ -4,6 +4,8 @@
 
 ### 2026-12-21
 
+- Added a read-only structured edit preview check to `verify-mcp.py` and documented the native ToastCore save workflow. New Lab programmers receive a personal copy of the inherited size quota so stock `@verb` accepts eligible creations. Existing accounts keep their settings.
+
 - Added `compare_objects` to the portable `@mcp` feature. Compare two objects or check an object against its primary parent. The default shows equal-valued overrides. Use `ignore_same_value` to hide them or set `differences_only` to false to include matches.
 - Updated the [manual installer](moo/install.moo) and `verify-mcp.py`. The verifier checks parent comparison and an empty result for identical objects when both the feature and MCP server support the tool.
 

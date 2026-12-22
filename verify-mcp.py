@@ -52,6 +52,17 @@ def main():
             source = tool("verb-data", {"object": hello["feature"], "verb": "@mcp"}, 4)
             if not source["source"]["code_lines"]:
                 raise RuntimeError("The lab profile could not read the installed verb source.")
+            if {"prepare_verb_edit", "save_verb_edit"} <= names:
+                preview = tool("prepare_verb_edit", {"target": hello["feature"] + ":@mcp",
+                                                    "body": source["source"]["code_lines"]}, 9)
+                if (preview["status"] != "preview" or preview["vms"] or
+                        preview["before"]["body"] != source["source"]["code_lines"] or
+                        not preview["before"]["revision"].startswith("sha256:") or
+                        preview["diff"]["added"] or preview["diff"]["removed"]):
+                    raise RuntimeError("Structured verb preview disagrees with the installed source.")
+                print("Structured verb preview verified.")
+            else:
+                print("Structured verb editing unavailable. Check the MCP revision.")
             batches = {"verb_data_batch", "object_data_batch"}
             if batches <= names and batches <= set(hello.get("operations", [])):
                 verbs = tool("verb_data_batch", {"targets": [hello["feature"] + ":@mcp"],

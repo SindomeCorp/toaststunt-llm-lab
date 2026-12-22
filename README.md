@@ -171,6 +171,18 @@ To regenerate the interactive transcript from the canonical [feature source](moo
 python3 moo/install.py --transcript > moo/install.moo
 ```
 
+## Structured verb editing
+
+With an updated [moo-mcp](https://github.com/SindomeCorp/moo-mcp/blob/main/docs/verb-editing.md), use `prepare_verb_edit` for live source, a revision and an optional diff. Use `save_verb_edit` with that revision, the full replacement body and a one-line note. Include `create_args` such as `["this","none","this"]` in both calls to create a local verb. The tool checks the new slot before programming and reads back the result. A failed first compile can leave an empty verb. Repair it as an existing verb.
+
+Reads use the installed v1 feature. Writes use the programmer's native `@verb` and `@program` commands and require compatible stock ToastCore prompts. The receipt includes the note. Stock ToastCore has no VMS note prompt. Feature eval can stay disabled. No feature reinstall is needed. Restart the updated MCP process and run `python3 verify-mcp.py` to check the catalog and a read-only preview.
+
+Fresh stock installs copy the inherited `size_quota` to the new programmer because ToastCore checks for a personal quota. Existing accounts are unchanged. If `@verb` reports quota exceeded despite available space, have the Lab administrator check the account's quota and unmeasured objects. For a stock Lab with a clear inherited quota, the wizard can initialize the existing allowance after confirming the account with `hello`. Replace `#123` with the verified programmer number.
+
+```moo
+;;p = #123; if (p.name == "LabProgrammer" && p.programmer && !p.wizard && is_clear_property(p, "size_quota")) p.size_quota = p.size_quota; endif
+```
+
 ## Batch inspection
 
 The portable feature supports `verb_data_batch`, `object_data_batch` and `compare_objects` through the standard `@mcp` dispatcher. All three use the attached programmer's permissions and work with feature eval disabled. Use the matching [moo-mcp tool profile](https://github.com/SindomeCorp/moo-mcp/blob/main/docs/batch-inspection.md). Call `hello` to check the installed operations. Example arguments for the three tools follow.
