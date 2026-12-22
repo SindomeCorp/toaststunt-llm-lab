@@ -923,6 +923,12 @@ endif
 if (maphaskey(r, "operation"))
   raise(E_INVARG);
 endif
+encoded = generate_json(r, "common-subset", true);
+"Reject raw controls in values and keys before persisting the request. Skip escaped backslashes.";
+encoded = strsub(encoded, "\\\\", "");
+if (match(encoded, "\\[nrtbf]") || match(encoded, "\\u00[01][0-9a-f]"))
+  raise(E_INVARG, "Use single-line fixture values without control characters.");
+endif
 this:fixture_lock();
 try
   if (op in {"create", "extend"} || this.fixture_registry)
@@ -1122,7 +1128,6 @@ elseif (op == "cleanup")
 elseif (op == "extend")
   deadline = min(max(time(), f["expires_at"]) + minutes * 60, time() + this.fixture_policy["max_minutes"] * 60);
   this.fixture_registry[key]["expires_at"] = deadline;
-  this.fixture_registry[key]["status"] = "active";
   if (maphaskey(f, "expired_attempt"))
     this.fixture_registry[key] = mapdelete(this.fixture_registry[key], "expired_attempt");
   endif
@@ -1588,8 +1593,10 @@ if (!preview)
     report["completed_at"] = time();
     this.fixture_history = {mapdelete(report, "results"), @this.fixture_history[1..min($, this.fixture_policy["history_count"] - 1)]};
   else
-    this.fixture_registry[key]["status"] = pending ? "blocked" | "active";
-    this.fixture_registry[key]["issues"] = pending;
+    "A partial rollback did not check existing members. Keep their blockers.";
+    issues = rollback ? {@f["issues"], @pending} | pending;
+    this.fixture_registry[key]["status"] = issues ? "blocked" | "active";
+    this.fixture_registry[key]["issues"] = issues;
   endif
 endif
 return report;

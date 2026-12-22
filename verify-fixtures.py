@@ -34,6 +34,9 @@ def check(c):
         if (row["location"] != fixture["objects"]["room"] or
                 row["properties"]["key"]["value"] != [False, row["location"] + "|obj"]):
             raise RuntimeError("Incorrect nested value or location.")
+        request("extend_fixture", "E_INVARG", fixture_id=key)
+        if request("inspect_fixture", fixture_id=key)["expires_at"] != fixture["expires_at"]:
+            raise RuntimeError("Rejected extension changed expiry.")
         extended = request("extend_fixture", fixture_id=key, ttl_minutes=10)
         if extended["expires_at"] <= fixture["expires_at"]:
             raise RuntimeError("Expiry did not advance.")
@@ -49,11 +52,28 @@ def check(c):
             preview = request("cleanup_fixture", fixture_id=key, preview=True)
             if preview["results"]["room"] != "foreign_contents":
                 raise RuntimeError("Expected unrelated contents to prevent cleanup.")
+            if len(request("inspect_fixture", fixture_id=key)["members"]) != 2:
+                raise RuntimeError("Preview changed membership.")
+            partial = request("cleanup_fixture", fixture_id=key, preview=False)
+            if partial["blocked"] != ["room"] or partial["results"]["item"] != "recycled":
+                raise RuntimeError("Unexpected partial cleanup.")
+            request("extend_fixture", fixture_id=key, ttl_minutes=1)
+            extended = request("inspect_fixture", fixture_id=key)
+            if extended["status"] != "blocked" or extended["issues"] != ["room"]:
+                raise RuntimeError("Extension lost an existing blocker.")
+            request("add_fixture_objects", "E_PROPNF", fixture_id=key, objects=[
+                {"id": "failed", "parent": "$thing", "properties": {"missing_fixture_test_prop": 1}}])
+            detail = request("inspect_fixture", fixture_id=key)
+            if detail["issues"] != ["room"] or detail["status"] != "blocked":
+                raise RuntimeError("Extension or rollback lost an existing blocker.")
         finally:
             request("register_fixture_objects", fixture_id=key, objects=[{"id": "extra", "object": extra}])
-        if len(request("inspect_fixture", fixture_id=key)["members"]) != 3:
-            raise RuntimeError("Preview changed membership.")
+        if len(request("inspect_fixture", fixture_id=key)["members"]) != 2:
+            raise RuntimeError("Unexpected membership after re-registration.")
     finally:
+        preview = request("cleanup_fixture", fixture_id=key, preview=True)
+        if preview["blocked"] or preview["remaining"]:
+            raise RuntimeError(f"Check cleanup blockers in {key}: {preview}")
         cleaned = request("cleanup_fixture", fixture_id=key, preview=False)
         if cleaned["blocked"] or cleaned["remaining"]:
             raise RuntimeError(f"Check remaining objects in {key}: {cleaned}")

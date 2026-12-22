@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve cleanup blockers through extensions and failed additions. Reject raw control characters in fixture data before saving it.
+
 ### 2026-12-22
 
 - The launcher accepts a trusted local checkout in `state/moo-mcp-path` for testing unreleased bridge changes.
