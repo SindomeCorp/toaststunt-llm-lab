@@ -91,7 +91,7 @@ def main():
             f'notify(player, "{BOOTSTRAP}false");'
         )
         if not attached:
-            install(wizard, account)
+            install(wizard, account, allow_fixtures=True)
 
     with Console(HOST, port, credentials["programmer_user"], credentials["programmer_password"]) as programmer:
         response = programmer.request("hello", {})

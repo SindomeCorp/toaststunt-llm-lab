@@ -201,14 +201,38 @@ The portable feature supports `verb_data_batch`, `object_data_batch` and `compar
 
 Use `compare_objects` with one object to compare against its parent or two to compare a pair. Set `ignore_same_value` to true to hide overrides with the same effective value. To include every match, set `differences_only` to false instead. Unknown values remain visible. Follow `next_offset` while `truncated` is true.
 
+## Disposable fixtures
+
+Fresh stock Labs enable all eight [fixture tools](https://github.com/SindomeCorp/moo-mcp/blob/main/docs/fixtures.md) on the non-wizard programmer's feature. They work with feature eval off. Manual installs default to disabled. For a compatible development world only, add `--allow-fixtures` to the live installer command. Keep fixtures disabled on production worlds. The manual transcript also installs them disabled.
+
+Call `hello` and check for `create_fixture` in `operations`. Call `list_fixtures` with `{}`. To try a disposable group, use `create_fixture` with the following arguments.
+
+```json
+{"name":"inventory-test","ttl_minutes":15,"objects":[{"id":"room","parent":"$room"},{"id":"item","parent":"$thing","location":"room"}]}
+```
+
+Use the returned `fixture_id` for `inspect_fixture`, `add_fixture_objects` and `extend_fixture`. Call `cleanup_fixture` with `preview: true` first. Then pass `preview: false` and verify zero remaining members. **Registration authorizes recycling**. Use `register_fixture_objects` only for owned, disposable instances. `untrack_fixture_object` releases one member and leaves it in place.
+
+The feature uses stock ToastCore's recycler, quota and property permissions. Each tracked object receives a private local `mcp_fixture_token` to detect object number reuse. Untracking removes the matching tag. A readable value may have `ancestry_error` when a parent definition is private. The feature allows 10 groups and 50 members per group. Stock account limits can be lower. Leave room in the unmeasured object quota for the tag. Creation can initialize existing writable properties and resolve references between members. Normal creation and movement callbacks still run.
+
+The default lifetime is one hour. A checkpointed task checks once a minute, attempts up to three expired groups per pass and exits when the registry empties. A blocked group remains available for manual cleanup or extension. An interrupted worker is checked on the next fixture request. History retains up to 100 completions and filters out entries older than 24 hours. Cleanup verifies identity, owner, parents, contents, location, descendants and readable system references. Inspect blocked objects and handle external side effects separately.
+
+`python3 verify-mcp.py` checks discovery and listing. To exercise real writes on a development Lab, run `python3 verify-fixtures.py`. This uses the installed programmer login, creates temporary objects, tests rollback and blockers, and cleans its group. Stop other clients using that login during these checks.
+
 ### Upgrade an existing feature
 
-Fresh installations include all three operations. Updating the server alone leaves an existing feature unchanged. For an unmodified earlier feature, save a checkpoint, identify the feature and programmer with `hello`, and substitute their numbers in [install.moo](moo/install.moo).
+Updating the MCP server alone leaves the installed MOO feature unchanged. For a running stock Lab provisioned by this repository, update the checkout and bridge first. Run the preview and check the target, then apply when no one else is editing the feature.
 
-1. If upgrading from before batch inspection, install the five helper sections from `validate_inspection_request` through `inspection_batch` in order. If both batch operations already exist, update only the `@program` block of `inspection_properties`.
-2. Install `compare_properties` and `comparison_page`, including the stub commands for new verbs only. Check for existing names and preserve any local customizations.
-3. Update only the `@program` block for `dispatch`. Leave creation and attachment commands out of the upgrade.
-4. Run `python3 verify-mcp.py` with the matching MCP server. Check for “Both batch inspection tools verified.” and “Object comparison verified.” before saving another checkpoint.
+```sh
+python3 moo/upgrade-fixtures.py
+python3 moo/upgrade-fixtures.py --apply
+python3 verify-mcp.py
+python3 verify-fixtures.py
+```
+
+The upgrade uses the local Wizard credentials. It checks the stock dispatcher and any inspection helper it will replace, refuses existing fixture installations, and saves a private pre-upgrade checkpoint in `state/`. It adds missing batch and comparison helpers, copies an inherited personal size quota if necessary, programs through `@program`, switches dispatch last and checkpoints again. It preserves the feature, account, existing wizard flag, credentials and eval setting. For an existing wizard programmer, check that you intend to use that authority and restrict access to your Lab. Expect “Fixture catalog and listing verified.” Reconnect clients after updating. If interrupted, inspect the partial install before proceeding. To restore the backup, stop the Lab and archive the entire current state first. Restore the saved checkpoint as `state/toastcore.db` with the matching credentials and move any newer `.new` file aside before starting the service. Restoring a checkpoint discards subsequent world changes.
+
+For a custom installation, save a checkpoint, identify the feature and programmer with `hello`, and use [install.moo](moo/install.moo) as a reference. Preserve local changes. Skip feature creation and attachment. Add the seven private fixture properties from the setup block to the existing feature with the programmer as owner. Leave `fixture_enabled` at zero. Install missing inspection helpers from `validate_inspection_request` through `comparison_page`, update `inspection_properties`, then install every `fixture_` helper and update `dispatch` last. Use stub commands only for new verbs. Check recycler, quota and initialization behavior before enabling fixtures on a compatible development world. With the verified feature number in place of `#123`, use `@set #123.fixture_enabled to 1`. Run both checks above and checkpoint the verified changes.
 
 ## Update components or test a different MCP server
 
@@ -225,7 +249,9 @@ To update only ToastStunt, or select a particular engine version:
 
 Each engine revision builds in its own directory. The engine link changes only after a successful build, then the service restarts and loads the latest checkpoint. A later setup run selects the latest engine again. Before changing engine versions, stop the lab and keep a separate database backup: an older engine may be unable to load a checkpoint saved by a newer engine.
 
-The MCP launcher runs `vendor/moo-mcp/src/index.js` with the lab profile at `vendor/moo-mcp/config/toaststunt-llm-lab.tools.json`. To use another MCP server repository, set `MOO_MCP_SOURCE` to a repository URL or an absolute checkout path when running setup. By default, setup fetches that source's default branch. To select a specific commit, also set `MOO_MCP_REVISION` to its full 40-character lowercase commit SHA. The selected commit must include the lab profile. Repeat these overrides on later setup runs if you want to keep using that source or commit.
+To test an unpublished bridge, write the absolute path of a trusted local moo-mcp checkout with dependencies installed to `state/moo-mcp-path` (one line). Reconnect the client and run `python3 verify-mcp.py`. The launcher executes code from that checkout with your Lab login. Remove that file to return to the vendor revision. Setup continues to manage the vendor checkout independently.
+
+By default the MCP launcher runs `vendor/moo-mcp/src/index.js` with the lab profile at `vendor/moo-mcp/config/toaststunt-llm-lab.tools.json`. To use another MCP server repository, set `MOO_MCP_SOURCE` to a repository URL or an absolute checkout path when running setup. By default, setup fetches that source's default branch. To select a specific commit, also set `MOO_MCP_REVISION` to its full 40-character lowercase commit SHA. The selected commit must include the lab profile. Repeat these overrides on later setup runs if you want to keep using that source or commit.
 
 ## Uninstall
 

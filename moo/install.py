@@ -95,7 +95,18 @@ def definitions():
         yield name, args, body.rstrip()
 
 
-def feature_setup(programmer, allow_eval, feature_parent):
+def fixture_properties(allow_fixtures):
+    return f'''private = {{who, ""}};
+add_property(f, "fixture_enabled", {int(allow_fixtures)}, private);
+add_property(f, "fixture_registry", [], private);
+add_property(f, "fixture_history", {{}}, private);
+add_property(f, "fixture_next", 1, private);
+add_property(f, "fixture_worker", 0, private);
+add_property(f, "fixture_busy", 0, private);
+add_property(f, "fixture_policy", ["ttl_minutes" -> 60, "max_minutes" -> 1440, "max_objects" -> 50, "max_active" -> 10, "history_count" -> 100], private);'''
+
+
+def feature_setup(programmer, allow_eval, feature_parent, allow_fixtures=False):
     if programmer is not None and not re.fullmatch(r"#[0-9]+", programmer):
         raise ValueError("Programmer must be a numbered MOO object")
     if not re.fullmatch(r"(?:#[0-9]+|\$[A-Za-z_][A-Za-z_0-9]*)", feature_parent):
@@ -117,6 +128,7 @@ set_verb = {{who, "r"}};
 add_property(f, "mcp_programmer", who, set_verb);
 add_property(f, "mcp_eval_enabled", {enabled}, set_verb);
 add_property(f, "mcp_prototypes", [], set_verb);
+{fixture_properties(allow_fixtures)}
 f.feature_ok = 1;
 notify(player, "{BOOTSTRAP}" + generate_json([ "object" -> tostr(f), "programmer" -> tostr(who)]));'''
 
@@ -158,8 +170,32 @@ def transcript():
     print(";;" + attach("{{FEATURE}}", "{{PROGRAMMER}}"))
 
 
-def install(connection, programmer=None, allow_eval=False, feature_parent="$feature"):
-    receipt = connection.evaluate(one_line(feature_setup(programmer, allow_eval, feature_parent)))
+def program(connection, obj, account, name, args, body):
+    prompt = connection.command(f"@program {obj}:{name}")
+    if not re.search(r"programming|lines of input", prompt, re.I):
+        raise RuntimeError(f"Unable to start @program for {name}: {prompt}")
+    result = connection.command(body + "\n.")
+    if "brief, single line note" in result:
+        result += connection.command("Install the portable MCP feature.")
+    if "submit diff" in result.lower():
+        result += connection.command("no")
+    check = connection.evaluate(
+        f'code = verb_code({obj}, "{name}", false, true); '
+        f'metadata = verb_info({obj}, "{name}"); '
+        f'notify(player, "{BOOTSTRAP}" + generate_json('
+        f'["code" -> code, "metadata" -> {{tostr(metadata[1]), metadata[2], metadata[3]}}, '
+        f'"args" -> verb_args({obj}, "{name}")], "common-subset", true));'
+    )
+    code = [line for line in check["code"] if not line.startswith(
+        ('"VMS NOTE ', '"VMS VERSION ', '"Last modified by '))]
+    expected = [line for line in body.splitlines() if line.strip()]
+    if (len(code) != len(expected) or code[0] != expected[0]
+            or check["metadata"] != [account, "rxd", name] or check["args"] != args):
+        raise RuntimeError(f"Unexpected source or metadata after programming {name}: {result}")
+
+
+def install(connection, programmer=None, allow_eval=False, feature_parent="$feature", allow_fixtures=False):
+    receipt = connection.evaluate(one_line(feature_setup(programmer, allow_eval, feature_parent, allow_fixtures)))
     obj, account = receipt["object"], receipt["programmer"]
     if not all(re.fullmatch(r"#[0-9]+", ref) for ref in (obj, account)):
         raise RuntimeError("Invalid install receipt")
@@ -169,27 +205,7 @@ def install(connection, programmer=None, allow_eval=False, feature_parent="$feat
         for name, args, body in definitions():
             names.append(name)
             connection.evaluate(stub(obj, account, name, args))
-            prompt = connection.command(f"@program {obj}:{name}")
-            if not re.search(r"programming|lines of input", prompt, re.I):
-                raise RuntimeError(f"Unable to start @program for {name}: {prompt}")
-            result = connection.command(body + "\n.")
-            if "brief, single line note" in result:
-                result += connection.command("Install the portable MCP feature.")
-            if "submit diff" in result.lower():
-                result += connection.command("no")
-            check = connection.evaluate(
-                f'code = verb_code({obj}, "{name}", false, true); '
-                f'metadata = verb_info({obj}, "{name}"); '
-                f'notify(player, "{BOOTSTRAP}" + generate_json('
-                f'["code" -> code, "metadata" -> {{tostr(metadata[1]), metadata[2], metadata[3]}}, '
-                f'"args" -> verb_args({obj}, "{name}")], "common-subset", true));'
-            )
-            code = [line for line in check["code"] if not line.startswith(
-                ('"VMS NOTE ', '"VMS VERSION ', '"Last modified by '))]
-            expected = [line for line in body.splitlines() if line.strip()]
-            if (len(code) != len(expected) or code[0] != expected[0]
-                    or check["metadata"] != [account, "rxd", name] or check["args"] != args):
-                raise RuntimeError(f"Unexpected source or metadata after programming {name}: {result}")
+            program(connection, obj, account, name, args, body)
         receipt = connection.evaluate(attach(obj, account))
         if not receipt["attached"]:
             raise RuntimeError("Core rejected feature attachment")
@@ -206,6 +222,7 @@ def main():
     parser.add_argument("--username")
     parser.add_argument("--programmer", help="Install for an existing programmer when logged in as wizard")
     parser.add_argument("--feature-parent", default="$feature")
+    parser.add_argument("--allow-fixtures", action="store_true", help="Enable disposable fixtures on a development Lab only")
     parser.add_argument("--allow-eval", action="store_true")
     parser.add_argument("--request", nargs=2, metavar=("OP", "PARAMS_JSON"))
     parser.add_argument("--transcript", action="store_true", help="Print the manual stock ToastCore install")
@@ -219,7 +236,7 @@ def main():
         if args.request:
             result = connection.request(args.request[0], json.loads(args.request[1]))
         else:
-            result = install(connection, args.programmer, args.allow_eval, args.feature_parent)
+            result = install(connection, args.programmer, args.allow_eval, args.feature_parent, args.allow_fixtures)
         print(json.dumps(result, indent=2))
 
 

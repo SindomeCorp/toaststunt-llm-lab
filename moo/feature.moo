@@ -34,12 +34,18 @@ if (caller != this || caller_perms() != this.mcp_programmer || player != this.mc
   raise(E_PERM);
 endif
 {op, params} = args;
+fixtures = ["create_fixture" -> "create", "add_fixture_objects" -> "add", "register_fixture_objects" -> "register", "inspect_fixture" -> "inspect", "list_fixtures" -> "list", "extend_fixture" -> "extend", "untrack_fixture_object" -> "untrack", "cleanup_fixture" -> "cleanup"];
 if (op == "hello")
   ops = {"hello", "compare_objects", "verb_data_batch", "object_data_batch", "verb-data", "verbs-json", "props-json", "show-json", "contents", "location", "cored_json", "defines_verb_json", "defines_prop_json", "search-json", "run_moo_code_search", "prop-search"};
+  if (this.fixture_enabled)
+    ops = {@ops, @mapkeys(fixtures)};
+  endif
   if (this.mcp_eval_enabled)
     ops = {@ops, "run_moo_eval"};
   endif
   return ["protocol" -> 1, "server" -> server_version(), "feature" -> tostr(this), "programmer" -> tostr(player), "operations" -> ops, "regex" -> `!!function_info("pcre_match") ! E_INVARG => false'];
+elseif (maphaskey(fixtures, op))
+  return this:fixture_request(fixtures[op], params);
 elseif (op == "compare_objects")
   return this:comparison_page(params);
 elseif (op in {"verb_data_batch", "object_data_batch"})
@@ -451,12 +457,12 @@ endif
 return targets;
 
 @@ inspection_properties this none this
-":inspection_properties(OBJ object, LIST names, ?BOOL values=true, ?BOOL native=false) => MAP";
+":inspection_properties(OBJ object, LIST names, ?BOOL values=true, ?BOOL native=false, ?BOOL fixture=false) => MAP";
 "Inspect selected properties and follow clear values through their actual parent chain.";
 if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer)
   raise(E_PERM);
 endif
-{object, names, ?values = true, ?native = false} = args;
+{object, names, ?values = true, ?native = false, ?fixture = false} = args;
 rows = [];
 if (!names)
   return rows;
@@ -472,35 +478,45 @@ for name in (names)
       {owner, perms} = property_info(object, name);
       row = ["owner" -> owner, "permissions" -> perms, "clear" -> is_clear_property(object, name) ? true | false];
       "Follow the first parent carrying the property, even after finding an override.";
-      origin = object;
-      while (1)
-        if (ticks_left() < 5000 || seconds_left() < 2)
-          suspend(0);
-        endif
-        if (!maphaskey(row, "value_from") && !is_clear_property(origin, name))
-          row["value_from"] = origin;
-        endif
-        next = #-1;
-        for base in (parents(origin))
-          if (property_exists(base, name))
-            next = base;
+      try
+        origin = object;
+        while (1)
+          if (ticks_left() < 5000 || seconds_left() < 2)
+            suspend(0);
+          endif
+          if (!maphaskey(row, "value_from") && !is_clear_property(origin, name))
+            row["value_from"] = origin;
+          endif
+          next = #-1;
+          for base in (parents(origin))
+            if (`property_info(base, name) ! E_PROPNF => 0')
+              next = base;
+              break;
+            endif
+          endfor
+          if (!valid(next))
+            row["defined_on"] = origin;
             break;
           endif
-        endfor
-        if (!valid(next))
-          row["defined_on"] = origin;
-          break;
+          origin = next;
+        endwhile
+      except (E_PERM)
+        if (!fixture)
+          raise(E_PERM);
         endif
-        origin = next;
-      endwhile
+        row["ancestry_error"] = "E_PERM";
+      endtry
     endif
     if (values)
       value = object.(name);
+      if (fixture && value_bytes(value) <= 4096)
+        value = this:fixture_normalize(value);
+      endif
       kind = typeof(value);
       if (kind == WAIF || kind == ANON)
         row["type"] = kind == WAIF ? "waif" | "anonymous";
         row["value_error"] = "opaque";
-      elseif (value_bytes(value) > 65536)
+      elseif (value_bytes(value) > (fixture ? 4096 | 65536))
         row["value_error"] = "too_large";
       elseif (kind == LIST || kind == MAP)
         "Retain object, error and non-string key types inside collections.";
@@ -896,3 +912,684 @@ for i in [offset + 1..length(names)]
   page["results"] = {@page["results"], row};
 endfor
 return page;
+
+@@ fixture_request this none this
+":fixture_request(STR operation, MAP params) => MAP";
+"Serialize mutations across callbacks and keep one expiry task while groups exist.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{op, r} = args;
+if (maphaskey(r, "operation"))
+  raise(E_INVARG);
+endif
+this:fixture_lock();
+try
+  if (op in {"create", "extend"} || this.fixture_registry)
+    this:fixture_schedule();
+  endif
+  r["operation"] = op;
+  return this:fixture_dispatch(r);
+finally
+  this.fixture_busy = 0;
+endtry
+
+@@ fixture_lock this none this
+":fixture_lock() => NONE";
+"Only a queued task can still be holding the lock between commands.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+if (this.fixture_busy)
+  for t in (queued_tasks())
+    if (t[1] == this.fixture_busy)
+      raise(E_INVARG, "Fixture manager busy. Inspect again shortly.");
+    endif
+  endfor
+endif
+this.fixture_busy = task_id();
+
+@@ fixture_schedule this none this
+":fixture_schedule() => NONE";
+"A checkpoint preserves forked tasks. Replace a lost worker on create or extend.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+if (this.fixture_worker)
+  for t in (queued_tasks())
+    if (t[1] == this.fixture_worker && t[6] == this && t[7] == "fixture_schedule")
+      return;
+    endif
+  endfor
+endif
+fork worker (60)
+  while (this.fixture_enabled && this.fixture_worker == task_id() && player == this.mcp_programmer && player.programmer)
+    this:fixture_expire();
+    if (!this.fixture_registry)
+      break;
+    endif
+    suspend(60);
+  endwhile
+  if (this.fixture_worker == task_id())
+    this.fixture_worker = 0;
+  endif
+endfork
+this.fixture_worker = worker;
+
+@@ fixture_expire this none this
+":fixture_expire() => NONE";
+"Try up to three groups each minute. Blocked attempts need manual recovery.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+try
+  this:fixture_lock();
+except (E_INVARG)
+  return;
+endtry
+try
+  count = 0;
+  for f, key in (this.fixture_registry)
+    if (f["expires_at"] <= time() && !maphaskey(f, "expired_attempt"))
+      this:fixture_cleanup(key, false);
+      if (maphaskey(this.fixture_registry, key))
+        this.fixture_registry[key]["expired_attempt"] = time();
+      endif
+      count = count + 1;
+    endif
+    if (count >= 3)
+      break;
+    endif
+  endfor
+finally
+  this.fixture_busy = 0;
+endtry
+
+@@ fixture_dispatch this none this
+":fixture_dispatch(MAP request) => MAP";
+"Resolve only live fixture identifiers or names, and validate operation-specific arguments.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{r} = args;
+op = `r["operation"] ! E_RANGE => ""';
+allowed = ["list" -> {"history"}, "inspect" -> {"fixture_id", "include_properties"}, "create" -> {"name", "description", "objects", "ttl_minutes"}, "add" -> {"fixture_id", "objects"}, "register" -> {"fixture_id", "objects"}, "untrack" -> {"fixture_id", "member"}, "extend" -> {"fixture_id", "ttl_minutes"}, "cleanup" -> {"fixture_id", "preview"}];
+if (typeof(op) != STR || !maphaskey(allowed, op))
+  raise(E_INVARG, "Unknown fixture operation.");
+endif
+for value, field in (r)
+  if (!(field in {"operation", @allowed[op]}))
+    raise(E_INVARG, "Unexpected option " + field);
+  elseif (field in {"history", "preview"} && typeof(value) != BOOL)
+    raise(E_INVARG, "Use true or false.");
+  elseif (field == "objects" && typeof(value) != LIST)
+    raise(E_INVARG, "Expected a list of objects.");
+  endif
+endfor
+history = {};
+for report in (this.fixture_history)
+  if (report["completed_at"] + 86400 > time())
+    history = {@history, report};
+  endif
+endfor
+this.fixture_history = history;
+policy = this.fixture_policy;
+minutes = `r["ttl_minutes"] ! E_RANGE => policy["ttl_minutes"]';
+if (typeof(minutes) != INT || minutes < 1 || minutes > policy["max_minutes"])
+  raise(E_INVARG, tostr("Use 1 to ", policy["max_minutes"], " minutes."));
+elseif (op == "extend" && !maphaskey(r, "ttl_minutes"))
+  raise(E_INVARG, "Supply ttl_minutes.");
+elseif (op == "list")
+  return this:fixture_list(player, `r["history"] ! E_RANGE => false');
+elseif (op == "create")
+  return this:fixture_open(r, minutes);
+endif
+wanted = `r["fixture_id"] ! E_RANGE => ""';
+for f, key in (this.fixture_registry)
+  if ((key == wanted || f["name"] == wanted) && player == f["owner"])
+    return this:fixture_action(f, op, r, minutes);
+  endif
+endfor
+raise(E_INVARG, "No matching active fixture.");
+
+@@ fixture_list this none this
+":fixture_list(OBJ actor, BOOL history) => MAP";
+"List owned workspaces and optional recent cleanup receipts.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{actor, history} = args;
+active = done = {};
+for f in (mapvalues(this.fixture_registry))
+  if (f["owner"] == actor)
+    f["count"] = length(f["members"]);
+    f["expired"] = f["expires_at"] <= time() ? true | false;
+    active = {@active, mapdelete(f, "members")};
+  endif
+endfor
+for report in (history ? this.fixture_history | {})
+  if (report["owner"] == actor && report["completed_at"] + 86400 > time())
+    done = {@done, report};
+  endif
+endfor
+return ["fixtures" -> active, "history" -> done];
+
+@@ fixture_open this none this
+":fixture_open(MAP request, INT minutes) => MAP";
+"Reserve the name and a monotonic identifier before constructing members.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{request, minutes} = args;
+label = `request["name"] ! E_RANGE => ""';
+description = `request["description"] ! E_RANGE => ""';
+if (typeof(label) != STR || length(label) > 48 || !match(label, "^[a-zA-Z][a-zA-Z0-9_-]*$") || match(label, "^fixture-[0-9]+$"))
+  raise(E_INVARG, "Use a unique fixture name starting with a letter, up to 48 characters.");
+elseif (typeof(description) != STR || length(description) > 240)
+  raise(E_INVARG, "Use a description of up to 240 characters.");
+endif
+count = 0;
+for f in (mapvalues(this.fixture_registry))
+  if (f["name"] == label)
+    raise(E_INVARG, "Fixture name already in use.");
+  elseif (f["owner"] == player)
+    count = count + 1;
+  endif
+endfor
+if (count >= this.fixture_policy["max_active"])
+  raise(E_QUOTA, "Clean up an existing fixture first.");
+endif
+key = tostr("fixture-", this.fixture_next);
+this.fixture_next = this.fixture_next + 1;
+this.fixture_registry[key] = ["fixture_id" -> key, "name" -> label, "description" -> description, "owner" -> player, "created_at" -> time(), "expires_at" -> time() + 60 * minutes, "members" -> [], "status" -> "active", "issues" -> {}];
+if (specs = `request["objects"] ! E_RANGE => {}')
+  return this:fixture_add(key, specs, false, true);
+endif
+return this.fixture_registry[key];
+
+@@ fixture_action this none this
+":fixture_action(MAP f, STR op, MAP request, INT minutes) => MAP";
+"Keep expired fixtures available for inspection, recovery and explicit extension.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{f, op, r, minutes} = args;
+key = f["fixture_id"];
+if (op == "inspect")
+  return this:fixture_overview(f, `r["include_properties"] ! E_RANGE => {}');
+elseif (op == "cleanup")
+  return this:fixture_cleanup(key, `r["preview"] ! E_RANGE => false');
+elseif (op == "extend")
+  deadline = min(max(time(), f["expires_at"]) + minutes * 60, time() + this.fixture_policy["max_minutes"] * 60);
+  this.fixture_registry[key]["expires_at"] = deadline;
+  this.fixture_registry[key]["status"] = "active";
+  if (maphaskey(f, "expired_attempt"))
+    this.fixture_registry[key] = mapdelete(this.fixture_registry[key], "expired_attempt");
+  endif
+  return ["fixture_id" -> key, "expires_at" -> deadline];
+elseif (op == "untrack")
+  id = `r["member"] ! E_RANGE => ""';
+  if (!maphaskey(f["members"], id))
+    raise(E_INVARG, "Unknown fixture member.");
+  endif
+  this:fixture_release(f["members"][id]);
+  this.fixture_registry[key]["members"] = mapdelete(f["members"], id);
+  this.fixture_registry[key]["issues"] = setremove(f["issues"], id);
+  if (!this.fixture_registry[key]["issues"])
+    this.fixture_registry[key]["status"] = "active";
+  endif
+  return ["fixture_id" -> key, "untracked" -> id, "object" -> f["members"][id]["object"]];
+elseif (f["owner"] != player || f["expires_at"] <= time())
+  raise(E_PERM, "Only the owner may add objects to an unexpired fixture.");
+endif
+return this:fixture_add(key, `r["objects"] ! E_RANGE => {}', op == "register" ? true | false, false);
+
+@@ fixture_release this none this
+":fixture_release(MAP row) => NONE";
+"Remove the local identity tag only from the original owned object.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{row} = args;
+o = row["object"];
+if (valid(o) && o.owner == player && "mcp_fixture_token" in properties(o) && equal(o.mcp_fixture_token, row["instance_id"]))
+  delete_property(o, "mcp_fixture_token");
+endif
+
+@@ fixture_validate this none this
+":fixture_validate(MAP f, LIST specs, BOOL adopt) => NONE";
+"Validate names, parents, locations and option types before allocating anything.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{f, specs, adopt} = args;
+ids = mapkeys(f["members"]);
+if (typeof(specs) != LIST || !specs || length(ids) + length(specs) > this.fixture_policy["max_objects"])
+  raise(E_INVARG, "Expected a nonempty object list within the fixture limit.");
+endif
+for spec in (specs)
+  if (typeof(spec) != MAP || typeof(id = `spec["id"] ! E_RANGE => 0') != STR || !match(id, "^[a-zA-Z][a-zA-Z0-9_-]*$") || length(id) > 40 || id in ids)
+    raise(E_INVARG, "Each object requires a unique local id starting with a letter.");
+  endif
+  ids = {@ids, id};
+  keys = adopt ? {"object", "id"} | {"id", "parent", "name", "aliases", "location", "properties"};
+  for key in (mapkeys(spec))
+    if (!(key in keys))
+      raise(E_INVARG, "Unknown object option " + key);
+    endif
+  endfor
+  if (adopt)
+    ref = `spec["object"] ! E_RANGE => ""';
+    if (typeof(ref) != STR || !match(ref, "^#[0-9]+$"))
+      raise(E_INVARG, "Register a numbered object.");
+    endif
+    this:resolve_object(ref);
+    continue;
+  endif
+  base = this:resolve_object(`spec["parent"] ! E_RANGE => ""');
+  if (is_player(base) || base == #0 || base == this || `property_info(base, "mcp_fixture_token") ! E_PROPNF => 0')
+    raise(E_INVARG, "Expected a generic parent.");
+  elseif (typeof(`spec["properties"] ! E_RANGE => []') != MAP || typeof(`spec["aliases"] ! E_RANGE => {}') != LIST)
+    raise(E_INVARG, "Expected a properties map and a list of aliases.");
+  endif
+  for label in ({`spec["name"] ! E_RANGE => "default"', @`spec["aliases"] ! E_RANGE => {}'})
+    if (typeof(label) != STR || !label || length(label) > 120)
+      raise(E_INVARG, "Use names and aliases of 1 to 120 characters.");
+    endif
+  endfor
+endfor
+for spec in (specs)
+  if (maphaskey(spec, "location") && (!(spec["location"] in ids) || spec["location"] == spec["id"]))
+    raise(E_INVARG, "Location must be another member.");
+  endif
+endfor
+
+@@ fixture_add this none this
+":fixture_add(STR key, LIST specs, BOOL adopt, BOOL creating) => MAP";
+"Record each allocation before configuration. Publish adoptions together without recycling on failure.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{key, specs, adopt, creating} = args;
+f = this.fixture_registry[key];
+creator = f["owner"];
+rows = f["members"];
+added = [];
+try
+  this:fixture_validate(f, specs, adopt);
+  "Stock ToastCore also charges the creation against the unmeasured limit before adding the local tag.";
+  if (!adopt && !creator.wizard && $quota_utils:get_size_quota(creator, 1)[4] + length(specs) >= $quota_utils.max_unmeasured)
+    raise(E_QUOTA, "Insufficient unmeasured object quota for these members and their identity tags.");
+  endif
+  for spec in (specs)
+    if (ticks_left() < 32000 || seconds_left() < 2)
+      suspend(0);
+    endif
+    id = spec["id"];
+    if (!this.fixture_enabled)
+      raise(E_PERM);
+    elseif (adopt)
+      o = this:resolve_object(spec["object"]);
+      if (o in mapvalues(added))
+        raise(E_INVARG, "Repeated object.");
+      endif
+    else
+      o = $recycler:_create(this:resolve_object(spec["parent"]), creator);
+    endif
+    if (typeof(o) != OBJ || !valid(o))
+      raise(typeof(o) == ERR ? o | E_INVARG, "Creation failed. Check parent and quota.");
+    endif
+    if (!adopt)
+      rows[id] = ["object" -> o, "instance_id" -> "", "owner" -> creator, "parents" -> parents(o), "adopted" -> false, "tracked_at" -> time()];
+      this.fixture_registry[key]["members"] = rows;
+      added[id] = o;
+    endif
+    rows[id] = this:fixture_record(o, creator, adopt);
+    added[id] = o;
+    if (!adopt)
+      this.fixture_registry[key]["members"] = rows;
+    endif
+  endfor
+  for spec in (specs)
+    if (ticks_left() < 25000 || seconds_left() < 2)
+      suspend(0);
+    endif
+    if (!adopt)
+      this:fixture_configure(spec, rows, creator);
+    endif
+    this:fixture_member(rows[spec["id"]]);
+  endfor
+  this.fixture_registry[key]["members"] = rows;
+  return ["fixture_id" -> key, "name" -> f["name"], "expires_at" -> f["expires_at"], "objects" -> added, "status" -> f["status"]];
+except e (ANY)
+  response = ["fixture_id" -> key, "error" -> toliteral(e[1]), "message" -> e[2]];
+  if (adopt)
+    for member in (mapkeys(added))
+      `this:fixture_release(rows[member]) ! ANY';
+    endfor
+  elseif (added)
+    response["rollback"] = this:fixture_cleanup(key, false, mapkeys(added), true);
+  endif
+  if (creating && !this.fixture_registry[key]["members"])
+    this.fixture_registry = mapdelete(this.fixture_registry, key);
+  endif
+  return response;
+endtry
+
+@@ fixture_record this none this
+":fixture_record(OBJ o, OBJ creator, BOOL adopted) => MAP";
+"Use a private, local generation token so reusing an object number cannot authorize cleanup.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{o, creator, adopted} = args;
+if (!valid(o) || o.owner != creator || is_player(o) || o.programmer || o.wizard || o == this || o == #0 || children(o))
+  raise(E_INVARG, "Expected an owned non-player instance without descendants.");
+elseif (`property_info(o, "mcp_fixture_token") ! E_PROPNF => 0')
+  raise(E_INVARG, "Object already tagged.");
+elseif (adopted && this:corerefs(tostr(o)))
+  raise(E_INVARG, "System references cannot be adopted.");
+endif
+token = tostr(this, "-", task_id(), "-", time(), "-", random(1000000000));
+add_property(o, "mcp_fixture_token", token, {creator, ""});
+return ["object" -> o, "instance_id" -> token, "parents" -> parents(o), "owner" -> creator, "adopted" -> adopted, "tracked_at" -> time()];
+
+@@ fixture_member this none this
+":fixture_member(MAP row) => OBJ";
+"Accept only the recorded incarnation, owner and ancestry of a non-player object.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{row} = args;
+o = row["object"];
+if (!valid(o))
+  raise(E_INVARG, "already_recycled");
+elseif (is_player(o) || o == #0 || o == this || o.wizard || o.programmer)
+  raise(E_INVARG, "protected");
+elseif (!row["instance_id"] || !("mcp_fixture_token" in properties(o)) || !equal(o.mcp_fixture_token, row["instance_id"]) || !valid(o))
+  raise(E_INVARG, "identity_changed");
+elseif (o.owner != row["owner"])
+  raise(E_INVARG, "owner_changed");
+elseif (!equal(parents(o), row["parents"]))
+  raise(E_INVARG, "parent_changed");
+endif
+return o;
+
+@@ fixture_configure this none this
+":fixture_configure(MAP spec, MAP members, OBJ creator) => NONE";
+"Configure only a newly allocated object, with the creator's ordinary access.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{spec, members, creator} = args;
+row = members[spec["id"]];
+values = [];
+for value, key in (`spec["properties"] ! E_RANGE => []')
+  if (key in {"name", "owner", "location", "contents", "r", "w", "f", "programmer", "wizard", "anonymous", "mcp_fixture_token", "size_quota", "queued_task_limit", "aliases", "create_date", "owned_objects", "ownership_quota", "object_size"})
+    raise(E_INVARG, "Reserved property " + key);
+  endif
+  values[key] = this:fixture_value(value, members);
+endfor
+o = this:fixture_member(row);
+if (maphaskey(spec, "location"))
+  loc = this:fixture_member(members[spec["location"]]);
+endif
+for value, key in (values)
+  property_info(o, key);
+  o.(key) = value;
+endfor
+if (maphaskey(spec, "name"))
+  o:set_name(spec["name"]);
+  if (!valid(o) || o.mcp_fixture_token != row["instance_id"] || o.owner != creator || !equal(o.name, spec["name"]))
+    raise(E_INVARG, "Name change failed or object changed.");
+  endif
+endif
+if (maphaskey(spec, "aliases"))
+  if (typeof(o:set_aliases(spec["aliases"])) == ERR || !valid(o) || o.mcp_fixture_token != row["instance_id"] || o.owner != creator)
+    raise(E_INVARG, "Alias change failed or object changed.");
+  endif
+endif
+if (maphaskey(spec, "location"))
+  if (!valid(loc) || loc.mcp_fixture_token != members[spec["location"]]["instance_id"] || loc.owner != creator)
+    raise(E_INVARG, "Destination changed.");
+  endif
+  move(o, loc);
+  if (o.location != loc)
+    raise(E_INVARG, "Move failed.");
+  endif
+endif
+
+@@ fixture_value this none this
+":fixture_value(VAR value, MAP members, ?INT depth=0) => VAR";
+"Decode nested references and reject unsupported values before writing a property.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{value, members, ?depth = 0} = args;
+if (depth > 12)
+  raise(E_INVARG, "Too many nested values.");
+elseif (typeof(value) == LIST)
+  result = {};
+  for item in (value)
+    result = {@result, this:fixture_value(item, members, depth + 1)};
+  endfor
+  return result;
+elseif (typeof(value) == MAP && length(value) == 1 && maphaskey(value, "ref"))
+  id = value["ref"];
+  if (typeof(id) != STR || !maphaskey(members, id))
+    raise(E_INVARG, "Unknown fixture reference.");
+  endif
+  return this:fixture_member(members[id]);
+elseif (typeof(value) == MAP && length(value) == 1 && maphaskey(value, "object"))
+  return this:resolve_object(value["object"]);
+elseif (typeof(value) == MAP)
+  result = [];
+  for item, key in (value)
+    result[key] = this:fixture_value(item, members, depth + 1);
+  endfor
+  return result;
+elseif (typeof(value) == BOOL)
+  return value ? true | false;
+elseif (!(typeof(value) in {STR, INT, FLOAT}))
+  raise(E_INVARG, "Use a JSON value other than null.");
+endif
+return value;
+
+@@ fixture_normalize this none this
+":fixture_normalize(VAR value, ?INT depth=0) => VAR";
+"Rebuild stored booleans before JSON encoding, including values inside lists and maps.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{value, ?depth = 0} = args;
+if (depth > 16)
+  raise(E_QUOTA);
+elseif (typeof(value) == BOOL)
+  return value ? true | false;
+elseif (typeof(value) == LIST)
+  result = {};
+  for item in (value)
+    result = {@result, this:fixture_normalize(item, depth + 1)};
+  endfor
+  return result;
+elseif (typeof(value) == MAP)
+  result = [];
+  for item, key in (value)
+    result[key] = this:fixture_normalize(item, depth + 1);
+  endfor
+  return result;
+endif
+return value;
+
+@@ fixture_overview this none this
+":fixture_overview(MAP f, ?LIST props={}) => MAP";
+"Report live member state and the same eligibility decisions as a cleanup preview.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{f, ?props = {}} = args;
+if (typeof(props) != LIST || length(props) > 12)
+  raise(E_INVARG, "Inspect up to 12 named properties.");
+endif
+for field in (props)
+  if (typeof(field) != STR || !field || length(field) > 80)
+    raise(E_INVARG, "Expected property names.");
+  endif
+endfor
+preview = this:fixture_cleanup(f["fixture_id"], true);
+rows = [];
+for row, id in (f["members"])
+  if (ticks_left() < 18000)
+    suspend(0);
+  endif
+  detail = this:fixture_describe(row, props);
+  detail["cleanup"] = preview["results"][id];
+  rows[id] = detail;
+endfor
+f["members"] = rows;
+f["expired"] = time() >= f["expires_at"] ? true | false;
+return f;
+
+@@ fixture_describe this none this
+":fixture_describe(MAP row, LIST props) => MAP";
+"Read selected properties as the caller and distinguish stale records from live objects.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{row, props} = args;
+try
+  o = this:fixture_member(row);
+  row["name"] = o.name;
+  row["adopted"] = row["adopted"] ? true | false;
+  row["location"] = o.location;
+  row["contents"] = o.contents[1..min(50, $)];
+  row["children"] = length(children(o));
+  row["status"] = "valid";
+  if (props)
+    row["properties"] = this:inspection_properties(o, props, true, false, true);
+    if (!valid(o) || !equal(o.mcp_fixture_token, row["instance_id"]))
+      raise(E_INVARG, "identity_changed");
+    endif
+  endif
+except e (ANY)
+  row["status"] = e[1] == E_INVARG ? e[2] | toliteral(e[1]);
+endtry
+return row;
+
+@@ fixture_check this none this
+":fixture_check(MAP row, LIST inside, LIST removed) => STR";
+"Never displace unrelated contents, descendants or objects moved outside the fixture.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{row, inside, removed} = args;
+try
+  o = this:fixture_member(row);
+  if (children(o))
+    return "has_children";
+  elseif (o.location != $nothing && !(o.location in inside))
+    return "outside_fixture";
+  elseif (`o.recycle_denied ! E_PROPNF => 0')
+    return "recycle_denied";
+  endif
+  pending = 0;
+  for item in (o.contents)
+    if (!(item in inside))
+      return "foreign_contents";
+    elseif (!(item in removed))
+      pending = 1;
+    endif
+  endfor
+  if (pending)
+    return "waiting_for_contents";
+  elseif (this:corerefs(tostr(o)))
+    return "system_reference";
+  endif
+except e (ANY)
+  return e[1] == E_INVARG ? e[2] | toliteral(e[1]);
+endtry
+return "eligible";
+
+@@ fixture_dispose this none this
+":fixture_dispose(MAP row, LIST inside) => STR";
+"Repeat live checks before the normal recycler and verify that this incarnation is gone.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{row, inside} = args;
+try
+  status = this:fixture_check(row, inside, {});
+  if (status != "eligible")
+    return status;
+  endif
+  o = this:fixture_member(row);
+  if (o.contents || children(o) || (o.location != $nothing && !(o.location in inside)))
+    return "object_changed";
+  endif
+  result = $recycler:_recycle(o);
+  if (!valid(o))
+    return "recycled";
+  endif
+  return typeof(result) == ERR ? toliteral(result) | "recycle_failed";
+except e (ANY)
+  return toliteral(e[1]);
+endtry
+
+@@ fixture_cleanup this none this
+":fixture_cleanup(STR key, BOOL preview, ?LIST only={}, ?BOOL rollback=false) => MAP";
+"Recycle leaves first. A failed addition only unwinds new allocations.";
+if (caller != this || caller_perms() != this.mcp_programmer || player != this.mcp_programmer || !player.programmer || !this.fixture_enabled)
+  raise(E_PERM);
+endif
+{key, preview, ?only = {}, ?rollback = false} = args;
+f = this.fixture_registry[key];
+rows = f["members"];
+pending = rollback ? only | mapkeys(rows);
+result = [];
+removed = {};
+inside = {};
+for row in (mapvalues(rows))
+  if (ticks_left() < 15000)
+    suspend(0);
+  endif
+  if (typeof(live = `this:fixture_member(row) ! ANY => 0') == OBJ)
+    inside = {@inside, live};
+  endif
+endfor
+while (pending)
+  prior = pending;
+  for id in (prior)
+    if (ticks_left() < 26000 || seconds_left() < 2)
+      suspend(0);
+    endif
+    row = rows[id];
+    status = this:fixture_check(row, inside, removed);
+    if (status == "eligible")
+      status = preview ? "would_recycle" | this:fixture_dispose(row, inside);
+    endif
+    result[id] = status;
+    if (status in {"recycled", "already_recycled", "would_recycle"})
+      removed = {@removed, row["object"]};
+      pending = setremove(pending, id);
+      rows = mapdelete(rows, id);
+      if (!preview)
+        this.fixture_registry[key]["members"] = rows;
+      endif
+    endif
+  endfor
+  if (length(pending) == length(prior))
+    break;
+  endif
+endwhile
+report = ["fixture_id" -> key, "name" -> f["name"], "owner" -> f["owner"], "preview" -> preview, "results" -> result, "blocked" -> pending, "remaining" -> length(rows)];
+if (!preview)
+  if (!rows && !rollback)
+    this.fixture_registry = mapdelete(this.fixture_registry, key);
+    report["completed_at"] = time();
+    this.fixture_history = {mapdelete(report, "results"), @this.fixture_history[1..min($, this.fixture_policy["history_count"] - 1)]};
+  else
+    this.fixture_registry[key]["status"] = pending ? "blocked" | "active";
+    this.fixture_registry[key]["issues"] = pending;
+  endif
+endif
+return report;

@@ -63,6 +63,16 @@ def main():
                 print("Structured verb preview verified.")
             else:
                 print("Structured verb editing unavailable. Check the MCP revision.")
+            fixtures = {"create_fixture", "add_fixture_objects", "register_fixture_objects",
+                        "inspect_fixture", "list_fixtures", "extend_fixture",
+                        "untrack_fixture_object", "cleanup_fixture"}
+            if fixtures <= names and fixtures <= set(hello.get("operations", [])):
+                listing = tool("list_fixtures", {}, 10)
+                if not isinstance(listing.get("fixtures"), list) or not isinstance(listing.get("history"), list):
+                    raise RuntimeError("Unexpected fixture listing.")
+                print("Fixture catalog and listing verified.")
+            else:
+                print("Fixtures unavailable. Check the MCP revision and Lab fixture opt-in.")
             batches = {"verb_data_batch", "object_data_batch"}
             if batches <= names and batches <= set(hello.get("operations", [])):
                 verbs = tool("verb_data_batch", {"targets": [hello["feature"] + ":@mcp"],

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### 2026-12-22
+
+- The launcher accepts a trusted local checkout in `state/moo-mcp-path` for testing unreleased bridge changes.
+
+- Added eight [disposable fixture operations](README.md#disposable-fixtures) with ownership checks, local identity tags, automatic expiry, rollback, preview and cleanup. Stock Labs enable them during bootstrap. Manual installations require explicit opt-in.
+- Added a checkpointed upgrade for existing stock features, fixture discovery checks in `verify-mcp.py`, an optional lifecycle check in `verify-fixtures.py` and an updated install transcript.
+- The portable property inspector now uses `property_info` for compatibility with engines lacking `property_exists`. Fixture reads can report inaccessible ancestry separately from a readable value.
+
 ### 2026-12-21
 
 - Added a read-only structured edit preview check to `verify-mcp.py` and documented the native ToastCore save workflow. New Lab programmers receive a personal copy of the inherited size quota so stock `@verb` accepts eligible creations. Existing accounts keep their settings.
